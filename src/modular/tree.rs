@@ -90,6 +90,105 @@ impl Tree {
         self.num_leaves as usize
     }
 
+    /// Work around a jxl-oxide (0.12) decoder bug, keeping the stream valid.
+    ///
+    /// When the tree of a channel reduces to splits on one previous-channel
+    /// property (16 and up) whose leaves all use the same predictor, jxl-oxide
+    /// decodes the channel through a lookup-table fast path that is set up
+    /// without the previous channels, so it reads that property as 0, picks
+    /// the wrong contexts and rejects the image ("ANS stream verification
+    /// failed"). libjxl decodes such streams correctly.
+    ///
+    /// For those trees only, add a root split that always goes left (`y > -1`):
+    /// the table is then no longer the root and jxl-oxide uses its general
+    /// path. It costs a few bits and an unused context; other trees are kept
+    /// as they are, so their output does not change.
+    fn avoid_jxl_oxide_prev_channel_tables(self, streams: &[(u32, Vec<&Channel>)]) -> Self {
+        let hazard = streams.iter().any(|(stream, channels)| {
+            (0..channels.len()).any(|i| {
+                let (w, h) = (channels[i].w, channels[i].h);
+                let prev = channels[..i].iter().filter(|c| (c.w, c.h) == (w, h)).count();
+                w != 0 && h != 0 && self.is_jxl_oxide_prev_channel_table(i as i32, *stream as i32, prev)
+            })
+        });
+        if !hazard {
+            return self;
+        }
+        let root = self.to_build(0);
+        Tree::from_build(Build::Split {
+            prop: 2,
+            val: -1,
+            pred: Predictor::Gradient,
+            left: Box::new(root),
+            right: Box::new(Build::Leaf(Predictor::Gradient)),
+        })
+    }
+
+    /// Whether jxl-oxide would decode channel `channel` of `stream`, with `prev`
+    /// earlier channels of the same size, through its table fast path keyed on
+    /// a previous-channel property (see `avoid_jxl_oxide_prev_channel_tables`).
+    /// Conservative: it ignores jxl-oxide's limit on the table's value span.
+    fn is_jxl_oxide_prev_channel_table(&self, channel: i32, stream: i32, prev: usize) -> bool {
+        // Follow splits jxl-oxide resolves per channel: the channel and stream
+        // properties, and properties of previous channels that do not exist
+        // (their value is 0).
+        let resolve = |mut i: usize| loop {
+            match self.nodes[i] {
+                Node::Split { prop, val, left, right }
+                    if prop <= 1 || (prop >= 16 && (prop as usize - 16) / 4 >= prev) =>
+                {
+                    let v = match prop {
+                        0 => channel,
+                        1 => stream,
+                        _ => 0,
+                    };
+                    i = if v > val { left } else { right } as usize;
+                }
+                _ => return i,
+            }
+        };
+        let root = resolve(0);
+        let Node::Split { prop, .. } = self.nodes[root] else { return false };
+        if prop < 16 {
+            return false;
+        }
+        let mut stack = vec![root];
+        let mut leaves = 0;
+        let mut first_pred = None;
+        while let Some(i) = stack.pop() {
+            match self.nodes[i] {
+                Node::Split { prop: p, left, right, .. } if p == prop => {
+                    stack.push(resolve(left as usize));
+                    stack.push(resolve(right as usize));
+                }
+                // A split on another property makes jxl-oxide fall back to its general path.
+                Node::Split { .. } => return false,
+                Node::Leaf { pred, .. } => {
+                    leaves += 1;
+                    if *first_pred.get_or_insert(pred) != pred {
+                        return false;
+                    }
+                }
+            }
+        }
+        // jxl-oxide only builds a table from at least four ranges.
+        leaves >= 4
+    }
+
+    /// The subtree at node `i` in building form.
+    fn to_build(&self, i: usize) -> Build {
+        match self.nodes[i] {
+            Node::Split { prop, val, left, right } => Build::Split {
+                prop,
+                val,
+                pred: Predictor::Gradient,
+                left: Box::new(self.to_build(left as usize)),
+                right: Box::new(self.to_build(right as usize)),
+            },
+            Node::Leaf { pred, .. } => Build::Leaf(pred),
+        }
+    }
+
     #[inline(always)]
     fn leaf(&self, props: &[i32; NUM_PROPS]) -> (Predictor, u32) {
         let mut i = 0usize;
@@ -354,6 +453,44 @@ mod tests {
     }
 
     #[test]
+    fn guards_jxl_oxide_prev_channel_tables() {
+        let g = || Build::Leaf(Predictor::Gradient);
+        // Four ranges of property 19 (the previous channel's gradient residual),
+        // one predictor: jxl-oxide's table fast path, which ignores previous channels.
+        let table = || split(19, 0, split(19, 5, g(), g()), split(19, -5, g(), g()));
+        let tree = Tree::from_build(table());
+        assert!(!tree.is_jxl_oxide_prev_channel_table(0, 0, 0), "no previous channel: the splits resolve");
+        assert!(tree.is_jxl_oxide_prev_channel_table(1, 0, 1));
+        // Behind a split on the channel it is still a table for channel 1.
+        let by_channel = Tree::from_build(split(0, 0, table(), g()));
+        assert!(by_channel.is_jxl_oxide_prev_channel_table(1, 0, 1));
+        assert!(!by_channel.is_jxl_oxide_prev_channel_table(0, 0, 0));
+        // Not a table jxl-oxide takes the fast path for.
+        let mixed =
+            Tree::from_build(split(19, 0, split(19, 5, g(), g()), split(19, -5, g(), Build::Leaf(Predictor::West))));
+        assert!(!mixed.is_jxl_oxide_prev_channel_table(1, 0, 1));
+        let other = Tree::from_build(split(19, 0, split(19, 5, g(), g()), split(9, -5, g(), g())));
+        assert!(!other.is_jxl_oxide_prev_channel_table(1, 0, 1));
+        let three = Tree::from_build(split(19, 0, split(19, 5, g(), g()), g()));
+        assert!(!three.is_jxl_oxide_prev_channel_table(1, 0, 1));
+
+        // The guard adds an always-left root split and keeps every prediction.
+        let channels: Vec<Channel> = (0..3)
+            .map(|c| Channel { w: 19, h: 7, data: (0..19 * 7).map(|i| (i * 37 + c * 71) % 41 - 20).collect() })
+            .collect();
+        let refs: Vec<_> = channels.iter().collect();
+        let guarded = Tree::from_build(table()).avoid_jxl_oxide_prev_channel_tables(&[(1, refs.clone())]);
+        assert!(matches!(guarded.nodes[0], Node::Split { prop: 2, val: -1, .. }));
+        assert_eq!(guarded.num_leaves(), tree.num_leaves() + 1);
+        assert!(!(0..3).any(|c| guarded.is_jxl_oxide_prev_channel_table(c, 1, c as usize)));
+        let values = |t: &Tree| t.tokenize_par(&refs, 1, 1).iter().map(|t| t.value()).collect::<Vec<_>>();
+        assert_eq!(values(&guarded), values(&tree));
+        // Trees without the pattern are returned unchanged.
+        let kept = Tree::from_build(mixed.to_build(0)).avoid_jxl_oxide_prev_channel_tables(&[(1, refs.clone())]);
+        assert_eq!(kept.nodes.len(), mixed.nodes.len());
+    }
+
+    #[test]
     fn constant_planes_use_gradient_tree() {
         let channels: Vec<_> =
             [-91, 0, 255].into_iter().map(|v| Channel { w: 17, h: 13, data: vec![v; 17 * 13] }).collect();
@@ -491,6 +628,10 @@ impl Hist {
 
 /// Learn a tree for the given streams (each a list of channels).
 pub fn learn(streams: &[(u32, Vec<&Channel>)], opts: &LearnOptions) -> Tree {
+    learn_tree(streams, opts).avoid_jxl_oxide_prev_channel_tables(streams)
+}
+
+fn learn_tree(streams: &[(u32, Vec<&Channel>)], opts: &LearnOptions) -> Tree {
     // Constant planes (notably opaque alpha) need only their first sample and
     // zero gradient residuals thereafter. Sampling and weighted-predictor
     // training cannot improve those residuals, but still visit every pixel.
