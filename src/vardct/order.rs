@@ -244,13 +244,18 @@ pub fn compute(
         })
         .sum();
     let block_stride = positions.div_ceil(EST_POSITIONS).max(1);
-    // At most eight partial histograms are alive at a time.
-    let per = sample.len().div_ceil(threads.clamp(1, sample.len()).min(8));
-    let parts = par_map(sample.len().div_ceil(per), threads, |k| {
-        let mut hist = vec![0u32; ns * ZERO_DENSITY_CTX * EST_SYMS];
+    // The candidates are split into contiguous ranges, one per task: every
+    // task walks the whole sample but only fills (and scores) the histograms
+    // of its own candidates, so no partial histograms need merging and the
+    // result does not depend on the number of threads.
+    let tasks = threads.clamp(1, ns);
+    let parts = par_map(tasks, threads, |k| {
+        let (lo, hi) = (k * ns / tasks, (k + 1) * ns / tasks);
+        const SLOT: usize = ZERO_DENSITY_CTX * EST_SYMS;
+        let mut hist = vec![0u32; (hi - lo) * SLOT];
         let mut sampled = [0u32; NUM_ORDS];
         let mut natural = vec![0u32; 64 * 64];
-        for &g in &sample[k * per..((k + 1) * per).min(sample.len())] {
+        for &g in &sample {
             // Per group, so that the sample does not depend on the threads.
             let mut seen = 0usize;
             walk(tokens[g], group_blocks(layout, acs, bw, g), |a, c, nz_tok, coeffs| {
@@ -265,7 +270,9 @@ pub fn compute(
                 if c == CHANNELS[0] {
                     sampled[o] += 1;
                 }
-                if coeffs.is_empty() {
+                let (s0, s1) = slot_range[o][c];
+                let (s0, s1) = (s0.max(lo), s1.min(hi));
+                if coeffs.is_empty() || s0 >= s1 {
                     return;
                 }
                 let nb = a.num_blocks();
@@ -276,10 +283,9 @@ pub fn compute(
                 }
                 let base = coeff_ctx_base(num_ctx, nz_tok.ctx() % num_ctx);
                 let log = nb.trailing_zeros();
-                let (s0, s1) = slot_range[o][c];
-                for (si, slot) in slots.iter().enumerate().take(s1).skip(s0) {
-                    let perm = &slot.perm[nb..];
-                    let h = &mut hist[si * ZERO_DENSITY_CTX * EST_SYMS..(si + 1) * ZERO_DENSITY_CTX * EST_SYMS];
+                for si in s0..s1 {
+                    let perm = &slots[si].perm[nb..];
+                    let h = &mut hist[(si - lo) * SLOT..(si - lo + 1) * SLOT];
                     emit_coeffs(
                         base,
                         nz_tok.value(),
@@ -295,22 +301,15 @@ pub fn compute(
                 }
             });
         }
-        (hist, sampled)
+        hist.chunks(SLOT)
+            .zip(&slots[lo..hi])
+            .map(|(h, slot)| {
+                let scale = f64::from(blocks[slot.o]) / f64::from(sampled[slot.o].max(1));
+                h.chunks(EST_SYMS).map(entropy_bits).sum::<f64>() * scale
+            })
+            .collect::<Vec<f64>>()
     });
-    let mut hist = vec![0u32; ns * ZERO_DENSITY_CTX * EST_SYMS];
-    let mut sampled = [0u32; NUM_ORDS];
-    for (h, sm) in parts {
-        hist.iter_mut().zip(&h).for_each(|(a, b)| *a += b);
-        sampled.iter_mut().zip(&sm).for_each(|(a, b)| *a += b);
-    }
-    let coef_bits: Vec<f64> = hist
-        .chunks(ZERO_DENSITY_CTX * EST_SYMS)
-        .zip(&slots)
-        .map(|(h, slot)| {
-            let scale = f64::from(blocks[slot.o]) / f64::from(sampled[slot.o].max(1));
-            h.chunks(EST_SYMS).map(entropy_bits).sum::<f64>() * scale
-        })
-        .collect();
+    let coef_bits: Vec<f64> = parts.into_iter().flatten().collect();
     let mut out = CoeffOrders::natural();
     let mut total_gain = 0.0;
     for o in 0..NUM_ORDS {
