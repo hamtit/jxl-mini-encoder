@@ -158,6 +158,18 @@ fn aq_calibration(distance: f32, effort: u32) -> f32 {
     }
 }
 
+/// Distance above which the EPF strength is chosen per block (effort >= 6)
+/// on photographs, paintings and comics. At effort 7, qualities 30-90, this
+/// is 0.7% smaller at equal SSIMULACRA2 on Kodak and on paintings/comics than
+/// choosing it from distance 0.5, and faster at medium and high quality.
+const DYNAMIC_EPF_MIN_DISTANCE: f32 = 4.5;
+/// Share of constant 8x8 tiles from which the EPF strength is chosen per
+/// block from distance 0.5 (screenshots measure 0.66-0.85, vector art
+/// 0.39-0.87, comics up to 0.18, photographs and paintings about 0).
+const DYNAMIC_EPF_FLAT_SHARE: f32 = 0.3;
+/// Share of constant 8x8 tiles from which an image counts as flat graphics.
+const FLAT_GRAPHICS_SHARE: f32 = 0.85;
+
 fn initial_quant_dc(distance: f32) -> f32 {
     const DC_MUL: f32 = 0.3;
     let d = (0.5 * distance).max(distance.min(DC_MUL * ((1.0 / DC_MUL) * distance).powf(0.83)));
@@ -819,15 +831,16 @@ unsafe fn quantize_simd(coeffs: &[f32], weights: &[f32], w: usize, h: usize, m: 
     quantize_impl(coeffs, weights, w, h, m, thres, out)
 }
 
-/// Conservatively recognize flat graphics in the original RGB samples.
-/// Inspect at most 1024 complete 8x8 tiles, ignoring alpha. Requiring whole
-/// tiles to be constant avoids mistaking smooth photographic gradients for UI.
-fn flat_graphics(img: &ImageRef) -> bool {
+/// Share of constant-colour 8x8 tiles in the original RGB samples, from at
+/// most 1024 complete tiles (alpha ignored); 0 for images under four tiles.
+/// Requiring whole tiles to be constant avoids mistaking smooth photographic
+/// gradients for UI.
+fn flat_tile_share(img: &ImageRef) -> f32 {
     let (w, h) = (img.width as usize, img.height as usize);
     let (tw, th) = (w / 8, h / 8);
     let total = tw * th;
     if total < 4 {
-        return false;
+        return 0.0;
     }
     let count = total.min(1024);
     let stride = img.channels();
@@ -847,7 +860,7 @@ fn flat_graphics(img: &ImageRef) -> bool {
         });
         flat += usize::from(constant);
     }
-    flat * 100 >= count * 85
+    flat as f32 / count as f32
 }
 
 /// The alpha tree, learned either on a worker or (single-thread encodes) later
@@ -973,10 +986,11 @@ pub fn encode(
     // MINI_NO_GABORISH=1 turns it off. Like libjxl, only above distance 0.5:
     // at higher fidelity the sharpening overshoots on hard edges (graphics,
     // text) and costs several times the bytes for no gain.
+    let flat_share = flat_tile_share(img);
     let gaborish = params.adaptive_quant
         && d > 0.5
         && std::env::var_os("MINI_NO_GABORISH").is_none()
-        && !flat_graphics(img)
+        && flat_share < FLAT_GRAPHICS_SHARE
         && noise.unwrap_or_else(|| noise_level(img)) < NOISY_LEVEL;
     // Without Gaborish, scale the AQ target as libjxl does. Flat graphics
     // avoid the sharpening overshoot and extra edge coefficients.
@@ -1021,10 +1035,16 @@ pub fn encode(
         }
     };
     // libjxl (effort >= 6) picks the EPF strength of every block by decoding
-    // under a few candidates; that needs the pre-Gaborish original.
+    // under a few candidates; that needs the pre-Gaborish original. On
+    // photographs and paintings only at low fidelity: below
+    // DYNAMIC_EPF_MIN_DISTANCE the per-block strength map costs more bytes (a
+    // few % of the file at medium quality) than the smoothing gains over a
+    // constant strength. Images with many flat tiles (screenshots, vector
+    // art) keep it from distance 0.5: there the map is cheap and leaving hard
+    // edges unfiltered pays off.
     let dynamic_epf = opts.effort >= 6
         && params.epf_iters > 0
-        && d >= 0.5
+        && (d > DYNAMIC_EPF_MIN_DISTANCE || (flat_share >= DYNAMIC_EPF_FLAT_SHARE && d >= 0.5))
         && !mask1x1.is_empty()
         && std::env::var_os("MINI_NO_DYNAMIC_EPF").is_none();
     if gaborish {

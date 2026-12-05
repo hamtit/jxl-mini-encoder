@@ -1186,7 +1186,6 @@ impl<'a> Search<'a> {
         const MUL_16X16: f32 = 0.9346;
         const MUL_16X32: f32 = 1.039;
         const MUL_32X32: f32 = 1.032;
-        const MUL_64: f32 = 1.569;
         // 16x8 / 8x16 / 16x16 on aligned 2x2 squares, rectangles at the edges.
         for cy in (0..h).step_by(2) {
             for cx in (0..w).step_by(2) {
@@ -1217,12 +1216,11 @@ impl<'a> Search<'a> {
                 }
             }
         }
-        // 64x32 / 32x64 / 64x64 on a full tile.
-        // Below effort 8 the 64-sample transforms are not searched: on photos
-        // they are rarely chosen and cost ~9% of encode time at equal quality.
-        if w == 8 && h == 8 && inp.effort >= 8 {
-            self.divide_square(&mut tile, 8, 0, 0, MUL_64, MUL_64);
-        }
+        // The 64-sample transforms (64x64, 64x32, 32x64) are not searched at
+        // any effort: they were tried from effort 8, where they cost ~9% of
+        // encode time and made files larger at equal SSIMULACRA2 (Kodak 1.3%,
+        // paintings and comics 1.2%, screenshots 0.4%). The decoder side
+        // (tables, transforms) stays for completeness.
         if inp.effort >= 8 {
             for cy in 0..h.saturating_sub(1) {
                 for cx in 0..w.saturating_sub(1) {
