@@ -124,6 +124,7 @@ pub fn estimate_cost(counts: &[u32]) -> f64 {
 }
 
 /// Cost a prospective merge without allocating a temporary histogram.
+#[cfg(test)]
 pub fn estimate_merged_cost(a: &[u32], b: &[u32]) -> f64 {
     estimate_cost_counts(
         (0..a.len().max(b.len())).map(|i| a.get(i).copied().unwrap_or(0) + b.get(i).copied().unwrap_or(0)),
@@ -131,22 +132,24 @@ pub fn estimate_merged_cost(a: &[u32], b: &[u32]) -> f64 {
 }
 
 /// Cost of `a` with the counts of `b` (a part of it) removed.
+#[cfg(test)]
+#[allow(dead_code)]
 pub fn estimate_removed_cost(a: &[u32], b: &[u32]) -> f64 {
     estimate_cost_counts((0..a.len()).map(|i| a[i] - b.get(i).copied().unwrap_or(0)))
 }
 
-const XLOGX_N: usize = 4096;
+pub(crate) const XLOGX_N: usize = 4096;
 
 /// Histogram clustering repeatedly evaluates small integer counts. Tabulating
 /// c*log2(c) avoids a transcendental call per occupied bin, and the entropy is
 /// then xlogx(total) - sum(xlogx(count)). Use f64 to keep tie decisions stable.
-fn xlogx_table() -> &'static [f64; XLOGX_N] {
+pub(crate) fn xlogx_table() -> &'static [f64; XLOGX_N] {
     static TABLE: std::sync::OnceLock<[f64; XLOGX_N]> = std::sync::OnceLock::new();
     TABLE.get_or_init(|| std::array::from_fn(|i| if i == 0 { 0.0 } else { i as f64 * (i as f64).log2() }))
 }
 
 #[inline]
-fn xlogx_with(table: &[f64; XLOGX_N], count: u64) -> f64 {
+pub(crate) fn xlogx_with(table: &[f64; XLOGX_N], count: u64) -> f64 {
     if count < XLOGX_N as u64 { table[count as usize] } else { count as f64 * (count as f64).log2() }
 }
 

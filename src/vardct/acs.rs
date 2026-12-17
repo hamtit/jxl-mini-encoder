@@ -435,6 +435,7 @@ pub struct Search<'a> {
     cfg: Config,
     /// Whether the small 8x8 transforms are tried.
     small: bool,
+    check_flat: bool,
     /// Estimates already paid for while probing small transforms. Read-only
     /// during the parallel tile search; no scratch buffers are retained.
     probe_cache: Vec<((usize, usize), EstimateCache)>,
@@ -763,6 +764,7 @@ impl<'a> Search<'a> {
             dct,
             cfg,
             small: false,
+            check_flat: std::env::var_os("MINI_NO_FLAT").is_none(),
             probe_cache: Vec::new(),
             #[cfg(test)]
             disable_pruning: false,
@@ -822,7 +824,7 @@ impl<'a> Search<'a> {
             flat: [false; 64],
             flat_val: [[0.0; 3]; 64],
         };
-        if std::env::var_os("MINI_NO_FLAT").is_none() {
+        if self.check_flat {
             self.find_flat(&mut tile);
         }
         if tile.scratch.len() < SCRATCH_LEN {
