@@ -5,7 +5,7 @@ mod ans;
 
 use crate::bit_writer::{BitWriter, bits_for};
 use crate::parallel::par_map;
-use ans::{AnsDist, estimate_cost, estimate_merged_cost, estimate_removed_cost};
+use ans::{AnsDist, XLOGX_N, estimate_cost, xlogx_table, xlogx_with};
 
 /// A value to be entropy coded in a given context.
 ///
@@ -223,71 +223,290 @@ fn visit_values(
     }
 }
 
-fn merged_cost(a: &[u32], b: &[u32]) -> f64 {
-    estimate_merged_cost(a, b)
+/// Nonzero bins of one used context histogram.
+struct SparseHist {
+    alphabet: usize,
+    total: u64,
+    sum_xlogx: f64,
+    entries: Vec<(u16, u32)>,
+}
+
+impl SparseHist {
+    fn from_dense(h: &[u32], table: &[f64; XLOGX_N]) -> Self {
+        let mut total = 0u64;
+        let mut sum_xlogx = 0.0;
+        let mut entries = Vec::new();
+        for (sym, &c) in h.iter().enumerate() {
+            if c > 0 {
+                total += u64::from(c);
+                sum_xlogx += xlogx_with(table, u64::from(c));
+                entries.push((sym as u16, c));
+            }
+        }
+        SparseHist { alphabet: h.len(), total, sum_xlogx, entries }
+    }
+
+    fn cost(&self, table: &[f64; XLOGX_N]) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        let nonzero = self.entries.len();
+        if nonzero <= 1 {
+            return 12.0;
+        }
+        let header = 12.0 + 8.0 * nonzero as f64 + 5.0 * (self.alphabet - nonzero) as f64;
+        xlogx_with(table, self.total) - self.sum_xlogx + header
+    }
+}
+
+#[derive(Clone, Default)]
+struct ClusterHist {
+    counts: Vec<u32>,
+    total: u64,
+    nonzero: usize,
+    sum_xlogx: f64,
+}
+
+impl ClusterHist {
+    fn from_dense(h: &[u32], table: &[f64; XLOGX_N]) -> Self {
+        let mut total = 0u64;
+        let mut nonzero = 0usize;
+        let mut sum_xlogx = 0.0;
+        for &c in h {
+            if c > 0 {
+                total += u64::from(c);
+                nonzero += 1;
+                sum_xlogx += xlogx_with(table, u64::from(c));
+            }
+        }
+        ClusterHist { counts: h.to_vec(), total, nonzero, sum_xlogx }
+    }
+
+    fn from_sparse(s: &SparseHist) -> Self {
+        let mut counts = vec![0u32; s.alphabet];
+        for &(sym, v) in &s.entries {
+            counts[usize::from(sym)] = v;
+        }
+        ClusterHist { counts, total: s.total, nonzero: s.entries.len(), sum_xlogx: s.sum_xlogx }
+    }
+
+    fn cost(&self, table: &[f64; XLOGX_N]) -> f64 {
+        if self.total == 0 {
+            return 0.0;
+        }
+        if self.nonzero <= 1 {
+            return 12.0;
+        }
+        let header = 12.0 + 8.0 * self.nonzero as f64 + 5.0 * (self.counts.len() - self.nonzero) as f64;
+        xlogx_with(table, self.total) - self.sum_xlogx + header
+    }
+
+    fn add_sparse(&mut self, s: &SparseHist, table: &[f64; XLOGX_N]) {
+        if self.counts.len() < s.alphabet {
+            self.counts.resize(s.alphabet, 0);
+        }
+        self.total += s.total;
+        for &(sym, v) in &s.entries {
+            let c = &mut self.counts[usize::from(sym)];
+            let old = *c;
+            if old == 0 {
+                self.nonzero += 1;
+            } else {
+                self.sum_xlogx -= xlogx_with(table, u64::from(old));
+            }
+            let new = old + v;
+            *c = new;
+            self.sum_xlogx += xlogx_with(table, u64::from(new));
+        }
+    }
+
+    fn sub_sparse(&mut self, s: &SparseHist, table: &[f64; XLOGX_N]) {
+        self.total -= s.total;
+        for &(sym, v) in &s.entries {
+            let c = &mut self.counts[usize::from(sym)];
+            let old = *c;
+            self.sum_xlogx -= xlogx_with(table, u64::from(old));
+            let new = old - v;
+            *c = new;
+            if new == 0 {
+                self.nonzero -= 1;
+            } else {
+                self.sum_xlogx += xlogx_with(table, u64::from(new));
+            }
+        }
+        if self.nonzero == 0 {
+            self.sum_xlogx = 0.0;
+        }
+    }
+
+    fn merged_cost_sparse(&self, s: &SparseHist, table: &[f64; XLOGX_N]) -> f64 {
+        let total = self.total + s.total;
+        if total == 0 {
+            return 0.0;
+        }
+        let alphabet = self.counts.len().max(s.alphabet);
+        let mut nonzero = self.nonzero;
+        let mut sx = self.sum_xlogx;
+        for &(sym, v) in &s.entries {
+            let old = self.counts.get(usize::from(sym)).copied().unwrap_or(0);
+            if old == 0 {
+                nonzero += 1;
+            } else {
+                sx -= xlogx_with(table, u64::from(old));
+            }
+            sx += xlogx_with(table, u64::from(old + v));
+        }
+        if nonzero <= 1 {
+            return 12.0;
+        }
+        let header = 12.0 + 8.0 * nonzero as f64 + 5.0 * (alphabet - nonzero) as f64;
+        xlogx_with(table, total) - sx + header
+    }
+
+    fn removed_cost_sparse(&self, s: &SparseHist, table: &[f64; XLOGX_N]) -> f64 {
+        let total = self.total - s.total;
+        if total == 0 {
+            return 0.0;
+        }
+        let alphabet = self.counts.len();
+        let mut nonzero = self.nonzero;
+        let mut sx = self.sum_xlogx;
+        for &(sym, v) in &s.entries {
+            let old = self.counts[usize::from(sym)];
+            sx -= xlogx_with(table, u64::from(old));
+            let new = old - v;
+            if new == 0 {
+                nonzero -= 1;
+            } else {
+                sx += xlogx_with(table, u64::from(new));
+            }
+        }
+        if nonzero <= 1 {
+            return 12.0;
+        }
+        let header = 12.0 + 8.0 * nonzero as f64 + 5.0 * (alphabet - nonzero) as f64;
+        xlogx_with(table, total) - sx + header
+    }
+
+    fn add_cluster(&mut self, other: &ClusterHist, table: &[f64; XLOGX_N]) {
+        if self.counts.len() < other.counts.len() {
+            self.counts.resize(other.counts.len(), 0);
+        }
+        self.total += other.total;
+        for (d, &v) in self.counts.iter_mut().zip(&other.counts) {
+            if v == 0 {
+                continue;
+            }
+            let old = *d;
+            if old == 0 {
+                self.nonzero += 1;
+            } else {
+                self.sum_xlogx -= xlogx_with(table, u64::from(old));
+            }
+            let new = old + v;
+            *d = new;
+            self.sum_xlogx += xlogx_with(table, u64::from(new));
+        }
+    }
+
+    fn merged_cost_cluster(&self, other: &ClusterHist, table: &[f64; XLOGX_N]) -> f64 {
+        let total = self.total + other.total;
+        if total == 0 {
+            return 0.0;
+        }
+        let (base, add) = if self.counts.len() >= other.counts.len() { (self, other) } else { (other, self) };
+        let alphabet = base.counts.len();
+        let mut nonzero = base.nonzero;
+        let mut sx = base.sum_xlogx;
+        for (&old, &v) in base.counts.iter().zip(&add.counts) {
+            if v == 0 {
+                continue;
+            }
+            if old == 0 {
+                nonzero += 1;
+            } else {
+                sx -= xlogx_with(table, u64::from(old));
+            }
+            sx += xlogx_with(table, u64::from(old + v));
+        }
+        if nonzero <= 1 {
+            return 12.0;
+        }
+        let header = 12.0 + 8.0 * nonzero as f64 + 5.0 * (alphabet - nonzero) as f64;
+        xlogx_with(table, total) - sx + header
+    }
 }
 
 /// Group contexts with similar statistics. Returns the context map.
 fn cluster(hists: &[Vec<u32>], max_clusters: usize, refine_rounds: usize) -> (Vec<u8>, usize) {
     let max_clusters = max_clusters.clamp(1, 255);
-    let used: Vec<usize> = (0..hists.len()).filter(|&i| hists[i].iter().any(|&c| c > 0)).collect();
+    let table = xlogx_table();
+    let used: Vec<usize> =
+        hists.iter().enumerate().filter_map(|(i, h)| h.iter().any(|&c| c > 0).then_some(i)).collect();
     if used.is_empty() {
         return (vec![0; hists.len()], 1);
     }
-    let costs: Vec<f64> = hists.iter().map(|h| estimate_cost(h)).collect();
     // Seed clusters: farthest-first among the used contexts.
-    let mut cluster_hist: Vec<Vec<u32>> = Vec::new();
+    let mut cluster_hist: Vec<ClusterHist> = Vec::with_capacity(used.len().min(max_clusters));
     let mut assign = vec![0usize; hists.len()];
     if used.len() <= max_clusters {
         for (k, &i) in used.iter().enumerate() {
-            cluster_hist.push(hists[i].clone());
+            cluster_hist.push(ClusterHist::from_dense(&hists[i], table));
             assign[i] = k;
         }
     } else {
-        let first = *used.iter().max_by(|&&a, &&b| costs[a].total_cmp(&costs[b])).unwrap();
-        let mut seeds = vec![first];
-        let mut dist: Vec<f64> =
-            used.iter().map(|&i| merged_cost(&hists[i], &hists[first]) - costs[i] - costs[first]).collect();
-        while seeds.len() < max_clusters {
+        let sparse: Vec<SparseHist> = used.iter().map(|&i| SparseHist::from_dense(&hists[i], table)).collect();
+        let costs: Vec<f64> = sparse.iter().map(|s| s.cost(table)).collect();
+        let first = (0..used.len()).max_by(|&a, &b| costs[a].total_cmp(&costs[b])).unwrap();
+        let first_ch = ClusterHist::from_sparse(&sparse[first]);
+        let first_cost = costs[first];
+        let mut seed_hists = vec![first_ch];
+        let mut seed_costs = vec![first_cost];
+        let mut dist: Vec<f64> = (0..used.len())
+            .map(|j| seed_hists[0].merged_cost_sparse(&sparse[j], table) - costs[j] - first_cost)
+            .collect();
+        while seed_hists.len() < max_clusters {
             let (k, &d) = dist.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).unwrap();
             if d <= 0.0 {
                 break;
             }
-            let s = used[k];
-            seeds.push(s);
-            for (j, &i) in used.iter().enumerate() {
-                let dd = merged_cost(&hists[i], &hists[s]) - costs[i] - costs[s];
-                if dd < dist[j] {
-                    dist[j] = dd;
+            let scost = costs[k];
+            let sch = ClusterHist::from_sparse(&sparse[k]);
+            for (j, cur) in dist.iter_mut().enumerate() {
+                let dd = sch.merged_cost_sparse(&sparse[j], table) - costs[j] - scost;
+                if dd < *cur {
+                    *cur = dd;
                 }
             }
+            seed_hists.push(sch);
+            seed_costs.push(scost);
         }
-        cluster_hist = vec![Vec::new(); seeds.len()];
-        for &i in &used {
-            // Evaluate each candidate once. min_by's comparator would
-            // recompute the current best histogram for every challenger.
-            let best = (0..seeds.len())
-                .map(|k| (k, merged_cost(&hists[i], &hists[seeds[k]]) - costs[seeds[k]]))
+        cluster_hist = vec![ClusterHist::default(); seed_hists.len()];
+        for (&i, sh) in used.iter().zip(&sparse) {
+            let best = seed_hists
+                .iter()
+                .zip(&seed_costs)
+                .enumerate()
+                .map(|(k, (ch, &sc))| (k, ch.merged_cost_sparse(sh, table) - sc))
                 .min_by(|a, b| a.1.total_cmp(&b.1))
                 .unwrap()
                 .0;
             assign[i] = best;
-            add_into(&mut cluster_hist[best], &hists[i]);
+            cluster_hist[best].add_sparse(sh, table);
         }
         // Refinement (k-means style): move each context to the cluster where
         // it costs least, now that the clusters, not just their seeds, are
         // known. Sparse contexts in particular end up better placed.
-        let mut ccost: Vec<f64> = cluster_hist.iter().map(|h| estimate_cost(h)).collect();
+        let mut ccost: Vec<f64> = cluster_hist.iter().map(|h| h.cost(table)).collect();
         for _ in 0..refine_rounds {
             let mut moved = 0;
-            for &i in &used {
+            for (&i, sh) in used.iter().zip(&sparse) {
                 let k0 = assign[i];
-                let h = &hists[i];
-                let without_cost = estimate_removed_cost(&cluster_hist[k0], h);
+                let without_cost = cluster_hist[k0].removed_cost_sparse(sh, table);
                 let mut best = (ccost[k0] - without_cost, k0);
                 for (k, (ch, &cc)) in cluster_hist.iter().zip(&ccost).enumerate() {
                     if k != k0 {
-                        let d = merged_cost(ch, h) - cc;
+                        let d = ch.merged_cost_sparse(sh, table) - cc;
                         if d < best.0 {
                             best = (d, k);
                         }
@@ -295,12 +514,10 @@ fn cluster(hists: &[Vec<u32>], max_clusters: usize, refine_rounds: usize) -> (Ve
                 }
                 if best.1 != k0 {
                     let k = best.1;
-                    for (c, &v) in cluster_hist[k0].iter_mut().zip(h) {
-                        *c -= v;
-                    }
+                    cluster_hist[k0].sub_sparse(sh, table);
                     ccost[k0] = without_cost;
-                    add_into(&mut cluster_hist[k], h);
-                    ccost[k] = estimate_cost(&cluster_hist[k]);
+                    cluster_hist[k].add_sparse(sh, table);
+                    ccost[k] = cluster_hist[k].cost(table);
                     assign[i] = k;
                     moved += 1;
                 }
@@ -313,11 +530,11 @@ fn cluster(hists: &[Vec<u32>], max_clusters: usize, refine_rounds: usize) -> (Ve
     // Greedy pairwise merging while it saves bits.
     let n = cluster_hist.len();
     let mut alive = vec![true; n];
-    let mut ccost: Vec<f64> = cluster_hist.iter().map(|h| estimate_cost(h)).collect();
-    let mut delta = vec![vec![f64::INFINITY; n]; n];
+    let mut ccost: Vec<f64> = cluster_hist.iter().map(|h| h.cost(table)).collect();
+    let mut delta = vec![f64::INFINITY; n * n];
     for a in 0..n {
         for b in a + 1..n {
-            delta[a][b] = merged_cost(&cluster_hist[a], &cluster_hist[b]) - ccost[a] - ccost[b];
+            delta[a * n + b] = cluster_hist[a].merged_cost_cluster(&cluster_hist[b], table) - ccost[a] - ccost[b];
         }
     }
     let mut remap: Vec<usize> = (0..n).collect();
@@ -327,9 +544,10 @@ fn cluster(hists: &[Vec<u32>], max_clusters: usize, refine_rounds: usize) -> (Ve
             if !alive[a] {
                 continue;
             }
+            let row = &delta[a * n..a * n + n];
             for b in a + 1..n {
-                if alive[b] && delta[a][b] < best.0 {
-                    best = (delta[a][b], a, b);
+                if alive[b] && row[b] < best.0 {
+                    best = (row[b], a, b);
                 }
             }
         }
@@ -338,19 +556,19 @@ fn cluster(hists: &[Vec<u32>], max_clusters: usize, refine_rounds: usize) -> (Ve
             break;
         }
         let hb = std::mem::take(&mut cluster_hist[b]);
-        add_into(&mut cluster_hist[a], &hb);
+        cluster_hist[a].add_cluster(&hb, table);
         alive[b] = false;
         for r in remap.iter_mut() {
             if *r == b {
                 *r = a;
             }
         }
-        ccost[a] = estimate_cost(&cluster_hist[a]);
+        ccost[a] = cluster_hist[a].cost(table);
         for c in 0..n {
             if c != a && alive[c] {
-                let v = merged_cost(&cluster_hist[a], &cluster_hist[c]) - ccost[a] - ccost[c];
+                let v = cluster_hist[a].merged_cost_cluster(&cluster_hist[c], table) - ccost[a] - ccost[c];
                 let (x, y) = if a < c { (a, c) } else { (c, a) };
-                delta[x][y] = v;
+                delta[x * n + y] = v;
             }
         }
     }
@@ -358,10 +576,7 @@ fn cluster(hists: &[Vec<u32>], max_clusters: usize, refine_rounds: usize) -> (Ve
     let mut new_id = vec![usize::MAX; n];
     let mut next = 0;
     let mut map = vec![0u8; hists.len()];
-    for i in 0..hists.len() {
-        if !hists[i].iter().any(|&c| c > 0) {
-            continue;
-        }
+    for &i in &used {
         let c = remap[assign[i]];
         if new_id[c] == usize::MAX {
             new_id[c] = next;

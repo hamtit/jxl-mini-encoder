@@ -403,6 +403,232 @@ fn visit(
     }
 }
 
+/// Sample every `stride`-th pixel starting from `start + 1`, computing properties and
+/// residual tokens only on sampled pixels. When `!need_wp`, jumps directly by `stride`
+/// without touching non-sampled pixels.
+#[allow(clippy::too_many_arguments)]
+fn sample_channel<const N: usize>(
+    ch: &Channel,
+    index: i32,
+    stream: i32,
+    prev: &[&Channel],
+    need_wp: bool,
+    used_props: u32,
+    start: usize,
+    stride: usize,
+    opts: &LearnOptions,
+    npred: usize,
+    out: &mut [Sample<N>],
+) {
+    if out.is_empty() {
+        return;
+    }
+    let w = ch.w;
+    let h = ch.h;
+    let mut props = [0i32; NUM_PROPS];
+    props[0] = index;
+    props[1] = stream;
+    let need_p8 = (used_props & (1 << 8)) != 0;
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn emit_sample<const N: usize>(
+        ch: &Channel,
+        prev: &[&Channel],
+        used_props: u32,
+        need_p8: bool,
+        opts: &LearnOptions,
+        npred: usize,
+        x: usize,
+        y: usize,
+        cur: &[i32],
+        above: Option<&[i32]>,
+        above2: Option<&[i32]>,
+        nb: &Neighbors,
+        wp_pred: i64,
+        wp_max_err: i32,
+        props: &mut [i32; NUM_PROPS],
+        s: &mut Sample<N>,
+    ) {
+        let w = ch.w;
+        props[2] = y as i32;
+        let prev_grad = if x == 0 || !need_p8 {
+            0
+        } else {
+            let pnb = if y >= 2 && x >= 3 && x + 1 < w {
+                Neighbors::inner(x - 1, cur, above.unwrap(), above2.unwrap())
+            } else {
+                Neighbors::at(x - 1, cur, above, above2, w)
+            };
+            pnb.w.wrapping_sub(pnb.nw).wrapping_add(pnb.n)
+        };
+        base_props_masked(props, x, nb, prev_grad, wp_max_err, used_props);
+        let inner = y >= 2 && x >= 2 && x + 2 < w;
+        for (k, p) in prev.iter().enumerate() {
+            if (used_props >> (16 + 4 * k)) & 0xF != 0 {
+                if inner {
+                    let pcur = &p.data[y * w..(y + 1) * w];
+                    let pab = &p.data[(y - 1) * w..y * w];
+                    prev_channel_props_inner(props, k, pcur, pab, x);
+                } else {
+                    prev_channel_props(props, k, &p.data, w, x, y);
+                }
+            }
+        }
+        let v = cur[x];
+        for (dst, &p) in s.props.iter_mut().zip(&opts.props) {
+            *dst = props[p as usize];
+        }
+        for (kk, p) in opts.predictors.iter().take(npred).enumerate() {
+            let (t, e) = residual_token(v.wrapping_sub(p.predict(nb, wp_pred)));
+            s.tok[kk] = t;
+            s.extra[kk] = e;
+        }
+    }
+
+    if !need_wp {
+        let rem = (start + 1) % stride;
+        let mut idx = if rem == 0 { 0 } else { stride - rem };
+        for s in out.iter_mut() {
+            let y = idx / w;
+            let x = idx % w;
+            let cur = &ch.data[y * w..(y + 1) * w];
+            let above = (y > 0).then(|| &ch.data[(y - 1) * w..y * w]);
+            let above2 = (y > 1).then(|| &ch.data[(y - 2) * w..(y - 1) * w]);
+            let nb = if y >= 2 && x >= 2 && x + 2 < w {
+                Neighbors::inner(x, cur, above.unwrap(), above2.unwrap())
+            } else {
+                Neighbors::at(x, cur, above, above2, w)
+            };
+            emit_sample(ch, prev, used_props, need_p8, opts, npred, x, y, cur, above, above2, &nb, 0, 0, &mut props, s);
+            idx += stride;
+        }
+        return;
+    }
+
+    let mut wp = Weighted::new(w);
+    let mut counter = start;
+    let mut out_k = 0;
+    for y in 0..h {
+        let cur = &ch.data[y * w..(y + 1) * w];
+        let above = (y > 0).then(|| &ch.data[(y - 1) * w..y * w]);
+        let above2 = (y > 1).then(|| &ch.data[(y - 2) * w..(y - 1) * w]);
+        if y < 2 || w < 5 {
+            for x in 0..w {
+                let nb = Neighbors::at(x, cur, above, above2, w);
+                let wpp = wp.predict(&nb);
+                counter += 1;
+                if counter.is_multiple_of(stride) {
+                    emit_sample(
+                        ch,
+                        prev,
+                        used_props,
+                        need_p8,
+                        opts,
+                        npred,
+                        x,
+                        y,
+                        cur,
+                        above,
+                        above2,
+                        &nb,
+                        wpp.prediction,
+                        wpp.max_error,
+                        &mut props,
+                        &mut out[out_k],
+                    );
+                    out_k += 1;
+                }
+                wp.record(&wpp, cur[x]);
+            }
+        } else {
+            let (ab, ab2) = (above.unwrap(), above2.unwrap());
+            for x in 0..2 {
+                let nb = Neighbors::at(x, cur, above, above2, w);
+                let wpp = wp.predict(&nb);
+                counter += 1;
+                if counter.is_multiple_of(stride) {
+                    emit_sample(
+                        ch,
+                        prev,
+                        used_props,
+                        need_p8,
+                        opts,
+                        npred,
+                        x,
+                        y,
+                        cur,
+                        above,
+                        above2,
+                        &nb,
+                        wpp.prediction,
+                        wpp.max_error,
+                        &mut props,
+                        &mut out[out_k],
+                    );
+                    out_k += 1;
+                }
+                wp.record(&wpp, cur[x]);
+            }
+            for x in 2..w - 2 {
+                let nb = Neighbors::inner(x, cur, ab, ab2);
+                let wpp = wp.predict(&nb);
+                counter += 1;
+                if counter.is_multiple_of(stride) {
+                    emit_sample(
+                        ch,
+                        prev,
+                        used_props,
+                        need_p8,
+                        opts,
+                        npred,
+                        x,
+                        y,
+                        cur,
+                        above,
+                        above2,
+                        &nb,
+                        wpp.prediction,
+                        wpp.max_error,
+                        &mut props,
+                        &mut out[out_k],
+                    );
+                    out_k += 1;
+                }
+                wp.record(&wpp, cur[x]);
+            }
+            for x in w - 2..w {
+                let nb = Neighbors::at(x, cur, above, above2, w);
+                let wpp = wp.predict(&nb);
+                counter += 1;
+                if counter.is_multiple_of(stride) {
+                    emit_sample(
+                        ch,
+                        prev,
+                        used_props,
+                        need_p8,
+                        opts,
+                        npred,
+                        x,
+                        y,
+                        cur,
+                        above,
+                        above2,
+                        &nb,
+                        wpp.prediction,
+                        wpp.max_error,
+                        &mut props,
+                        &mut out[out_k],
+                    );
+                    out_k += 1;
+                }
+                wp.record(&wpp, cur[x]);
+            }
+        }
+    }
+    debug_assert_eq!(out_k, out.len());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -696,26 +922,8 @@ fn learn_sized<const N: usize>(streams: &[(u32, Vec<&Channel>)], opts: &LearnOpt
     par_tasks(tasks, opts.threads, |((si, i, start), out)| {
         let (stream, chans) = &streams[si];
         let ch = chans[i];
-        let mut counter = start;
-        let mut k = 0;
         let prev = previous_same_size(chans, i, if uses_prev { MAX_PREV_CHANNELS } else { 0 });
-        visit(ch, i as i32, *stream as i32, &prev, need_wp, used_props, |props, nb, wp, v| {
-            counter += 1;
-            if !counter.is_multiple_of(stride) {
-                return;
-            }
-            let s = &mut out[k];
-            k += 1;
-            for (dst, &p) in s.props.iter_mut().zip(&opts.props) {
-                *dst = props[p as usize];
-            }
-            for (kk, p) in opts.predictors.iter().take(npred).enumerate() {
-                let (t, e) = residual_token(v.wrapping_sub(p.predict(nb, wp)));
-                s.tok[kk] = t;
-                s.extra[kk] = e;
-            }
-        });
-        debug_assert_eq!(k, out.len());
+        sample_channel(ch, i as i32, *stream as i32, &prev, need_wp, used_props, start, stride, opts, npred, out);
     });
     let scale = stride as f64;
     // Candidate thresholds per property, from quantiles.
@@ -742,28 +950,34 @@ fn learn_sized<const N: usize>(streams: &[(u32, Vec<&Channel>)], opts: &LearnOpt
             out
         })
         .collect();
-    let mut idx: Vec<u32> = (0..samples.len() as u32).collect();
     let leaves = 1usize;
     let ntok = samples.iter().flat_map(|s| s.tok[..npred].iter()).map(|&t| t as usize + 1).max().unwrap_or(1);
-    // Bucket of every sample for every property, computed once: the same
-    // `partition_point` the split search would otherwise redo at each node.
-    // Row-major, so the counting pass touches one cache line per sample.
+    // Bucket of every sample for every property, packed tightly alongside residual
+    // tokens so tree building reads sequential compact rows and drops `samples` early.
     let active: Vec<usize> =
         (0..opts.props.len()).filter(|&pi| !thresholds[opts.props[pi] as usize].is_empty()).collect();
-    let bk: Vec<[u8; N]> = samples
-        .iter()
-        .map(|s| {
-            let mut row = [0u8; N];
+    let mut rows = vec![Row { tok: [0; 4], extra: [0; 4], bk: [0; N] }; samples.len()];
+    let fill_chunk = |out: &mut [Row<N>], src: &[Sample<N>]| {
+        for (r, s) in out.iter_mut().zip(src) {
+            r.tok = s.tok;
+            r.extra = s.extra;
             for &pi in &active {
                 let th = &thresholds[opts.props[pi] as usize];
-                row[pi] = th.partition_point(|&t| t < s.props[pi]) as u8;
+                r.bk[pi] = th.partition_point(|&t| t < s.props[pi]) as u8;
             }
-            row
-        })
-        .collect();
+        }
+    };
+    if opts.threads > 1 && samples.len() >= PAR_SPLIT_MIN {
+        let chunk = samples.len().div_ceil(opts.threads);
+        let tasks: Vec<_> = rows.chunks_mut(chunk).zip(samples.chunks(chunk)).collect();
+        par_tasks(tasks, opts.threads, |(out, src)| fill_chunk(out, src));
+    } else {
+        fill_chunk(&mut rows, &samples);
+    }
+    drop(samples);
     let lay = StatsLayout::new(opts, &thresholds, ntok, npred, active);
-    let ctx = Learner { samples: &samples, bk: &bk, ntok, thresholds: &thresholds, opts, npred, scale, lay };
-    let (root, _) = ctx.build(&mut idx, None, leaves, 0, opts.threads.max(1));
+    let ctx = Learner { ntok, thresholds: &thresholds, opts, npred, scale, lay };
+    let (root, _) = ctx.build(&mut rows, None, leaves, 0, opts.threads.max(1));
     Tree::from_build(root)
 }
 
@@ -853,10 +1067,22 @@ impl Stats {
     }
 }
 
-struct Learner<'a, const N: usize> {
-    samples: &'a [Sample<N>],
-    /// `bk[sample][prop_index]`: threshold bucket of each sample.
-    bk: &'a [[u8; N]],
+#[derive(Clone, Copy)]
+struct Row<const N: usize> {
+    tok: [u8; 4],
+    extra: [u8; 4],
+    bk: [u8; N],
+}
+
+#[derive(Clone, Copy)]
+struct Split {
+    cost: f64,
+    prop: u8,
+    bucket: u8,
+    val: i32,
+}
+
+struct Learner<'a> {
     /// Number of token values in use (counts beyond are zero).
     ntok: usize,
     thresholds: &'a [Vec<i32>],
@@ -866,7 +1092,7 @@ struct Learner<'a, const N: usize> {
     lay: StatsLayout,
 }
 
-impl<const N: usize> Learner<'_, N> {
+impl Learner<'_> {
     fn empty_stats(&self) -> Stats {
         Stats {
             counts: vec![0; self.lay.cnt_len],
@@ -875,41 +1101,39 @@ impl<const N: usize> Learner<'_, N> {
         }
     }
 
-    /// Statistics of the samples in `idx`, one pass over them for all properties.
-    fn count_seq(&self, idx: &[u32]) -> Stats {
+    /// Statistics of the samples in `rows`, one sequential pass for all properties.
+    fn count_seq<const N: usize>(&self, rows: &[Row<N>]) -> Stats {
         let (np, ntok) = (self.npred, self.ntok);
         let lay = &self.lay;
         let mut st = self.empty_stats();
         let whole = lay.nb.len() - 1;
-        for &i in idx {
-            let s = &self.samples[i as usize];
-            let row = &self.bk[i as usize];
+        for row in rows {
             for &p in &lay.active {
-                let b = usize::from(row[p]);
+                let b = usize::from(row.bk[p]);
                 st.btotal[lay.tot[p] + b] += 1;
                 let base = lay.cnt[p] + b * np * ntok;
                 let eb = lay.ext[p] + b * np;
                 for k in 0..np {
-                    st.counts[base + k * ntok + usize::from(s.tok[k])] += 1;
-                    st.bextra[eb + k] += u64::from(s.extra[k]);
+                    st.counts[base + k * ntok + usize::from(row.tok[k])] += 1;
+                    st.bextra[eb + k] += u64::from(row.extra[k]);
                 }
             }
             st.btotal[lay.tot[whole]] += 1;
             for k in 0..np {
-                st.counts[lay.cnt[whole] + k * ntok + usize::from(s.tok[k])] += 1;
-                st.bextra[lay.ext[whole] + k] += u64::from(s.extra[k]);
+                st.counts[lay.cnt[whole] + k * ntok + usize::from(row.tok[k])] += 1;
+                st.bextra[lay.ext[whole] + k] += u64::from(row.extra[k]);
             }
         }
         st
     }
 
-    fn count(&self, idx: &[u32], threads: usize) -> Stats {
-        if threads <= 1 || idx.len() < PAR_SPLIT_MIN {
-            return self.count_seq(idx);
+    fn count<const N: usize>(&self, rows: &[Row<N>], threads: usize) -> Stats {
+        if threads <= 1 || rows.len() < PAR_SPLIT_MIN {
+            return self.count_seq(rows);
         }
-        let chunk = idx.len().div_ceil(threads);
-        let parts = par_map(idx.len().div_ceil(chunk), threads, |c| {
-            self.count_seq(&idx[c * chunk..((c + 1) * chunk).min(idx.len())])
+        let chunk = rows.len().div_ceil(threads);
+        let parts = par_map(rows.len().div_ceil(chunk), threads, |c| {
+            self.count_seq(&rows[c * chunk..((c + 1) * chunk).min(rows.len())])
         });
         let mut it = parts.into_iter();
         let mut total = it.next().unwrap();
@@ -919,13 +1143,12 @@ impl<const N: usize> Learner<'_, N> {
         total
     }
 
-    /// Per-predictor token histograms of a node, straight from its samples.
-    fn node_hists(&self, idx: &[u32]) -> Vec<Hist> {
+    /// Per-predictor token histograms of a node, straight from its rows.
+    fn node_hists<const N: usize>(&self, rows: &[Row<N>]) -> Vec<Hist> {
         let mut hists = vec![Hist::new(); self.npred];
-        for &i in idx.iter() {
-            let s = &self.samples[i as usize];
+        for row in rows {
             for (k, h) in hists.iter_mut().enumerate() {
-                h.add(s.tok[k], s.extra[k]);
+                h.add(row.tok[k], row.extra[k]);
             }
         }
         hists
@@ -946,9 +1169,8 @@ impl<const N: usize> Learner<'_, N> {
             .collect()
     }
 
-    /// Best split of property `prop_index` from the node statistics:
-    /// (cost, prop, value).
-    fn best_split_for(&self, st: &Stats, prop_index: usize, prop: u8, hists: &[Hist]) -> Option<(f64, u8, i32)> {
+    /// Best split of property `prop_index` from the node statistics.
+    fn best_split_for(&self, st: &Stats, prop_index: usize, prop: u8, hists: &[Hist]) -> Option<Split> {
         let (np, ntok) = (self.npred, self.ntok);
         let th = &self.thresholds[prop as usize];
         if th.is_empty() {
@@ -958,7 +1180,7 @@ impl<const N: usize> Learner<'_, N> {
         let counts = &st.counts[lay.cnt[prop_index]..];
         let btotal = &st.btotal[lay.tot[prop_index]..];
         let bextra = &st.bextra[lay.ext[prop_index]..];
-        let mut best: Option<(f64, u8, i32)> = None;
+        let mut best: Option<Split> = None;
         // right = buckets[..=t], left = buckets[t+1..]
         let mut rcounts = [0u32; 4 * MAX_TOK];
         let mut rtotal = 0u32;
@@ -997,34 +1219,34 @@ impl<const N: usize> Learner<'_, N> {
                 }
                 lc = lc.min(lbits);
             }
-            let c = lc + rc;
-            if best.is_none_or(|b| c < b.0) {
-                best = Some((c, prop, val));
+            let cost = lc + rc;
+            if best.is_none_or(|b| cost < b.cost) {
+                best = Some(Split { cost, prop, bucket: t as u8, val });
             }
         }
         best
     }
 
-    /// Build the subtree for `idx`. `leaves` is the number of leaves so far
+    /// Build the subtree for `rows`. `leaves` is the number of leaves so far
     /// (depth-first), and the number after this subtree is returned. `stats`
     /// are the node's statistics when the parent already derived them.
-    fn build(
+    fn build<const N: usize>(
         &self,
-        idx: &mut [u32],
+        rows: &mut [Row<N>],
         stats: Option<Stats>,
         leaves: usize,
         depth: usize,
         threads: usize,
     ) -> (Build, usize) {
-        let leaf = idx.len() < 64 || leaves >= self.opts.max_leaves || depth > 40;
+        let leaf = rows.len() < 64 || leaves >= self.opts.max_leaves || depth > 40;
         let (st, hists) = match stats {
             Some(st) => {
                 let h = self.hists_of(&st);
                 (Some(st), h)
             }
-            None if leaf => (None, self.node_hists(idx)),
+            None if leaf => (None, self.node_hists(rows)),
             None => {
-                let st = self.count(idx, threads);
+                let st = self.count(rows, threads);
                 let h = self.hists_of(&st);
                 (Some(st), h)
             }
@@ -1037,32 +1259,32 @@ impl<const N: usize> Learner<'_, N> {
         }
         let st = st.expect("statistics of a split candidate");
         // Find the best split; each side picks its own best predictor.
-        let mut best: Option<(f64, u8, i32)> = None;
+        let mut best: Option<Split> = None;
         for (k, &prop) in self.opts.props.iter().enumerate() {
             if let Some(c) = self.best_split_for(&st, k, prop, &hists)
-                && best.is_none_or(|b| c.0 < b.0)
+                && best.is_none_or(|b| c.cost < b.cost)
             {
                 best = Some(c);
             }
         }
-        let Some((cost, prop, val)) = best else {
+        let Some(split) = best else {
             return (Build::Leaf(pred), leaves);
         };
-        let gain = (node_cost - cost) * self.scale;
+        let gain = (node_cost - split.cost) * self.scale;
         if gain < self.opts.split_cost {
             return (Build::Leaf(pred), leaves);
         }
-        // Partition: left (prop > val) first.
-        let prop_index = self.opts.props.iter().position(|&p| p == prop).unwrap();
+        // Partition: left (prop > val <=> bucket > split.bucket) first.
+        let prop_index = self.opts.props.iter().position(|&p| p == split.prop).unwrap();
         let mut k = 0;
-        for j in 0..idx.len() {
-            if self.samples[idx[j] as usize].props[prop_index] > val {
-                idx.swap(j, k);
+        for j in 0..rows.len() {
+            if rows[j].bk[prop_index] > split.bucket {
+                rows.swap(j, k);
                 k += 1;
             }
         }
         let leaves = leaves + 1;
-        let (l, r) = idx.split_at_mut(k);
+        let (l, r) = rows.split_at_mut(k);
         // Count the smaller side only; the larger one is the parent minus it.
         let (lst, rst) = if l.len() + r.len() >= SUB_MIN {
             if l.len() <= r.len() {
@@ -1096,7 +1318,7 @@ impl<const N: usize> Learner<'_, N> {
             let (right, after_r) = self.build(r, rst, after_l, depth + 1, threads);
             (left, right, after_r)
         };
-        (Build::Split { prop, val, pred, left: Box::new(left), right: Box::new(right) }, after)
+        (Build::Split { prop: split.prop, val: split.val, pred, left: Box::new(left), right: Box::new(right) }, after)
     }
 
     /// Re-apply the leaf limit to a subtree that was built with too much
