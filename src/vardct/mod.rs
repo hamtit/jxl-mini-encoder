@@ -349,11 +349,20 @@ impl Ctx<'_> {
         let (tw, th) = (gw.div_ceil(64), gh.div_ceil(64));
         let mut cmap = vec![[0i32; 2]; tw * th];
         {
-            for (t, slot) in cmap.iter_mut().enumerate() {
-                let (tx, ty) = (t % tw, t / tw);
-                let list: Vec<&Blk> = blks.iter().filter(|b| b.bx / 8 == tx && b.by / 8 == ty).collect();
-                for (k, c, src, base) in [(0usize, 0usize, &x_all, 0.0f32), (1, 2, &b_all, 1.0)] {
-                    slot[k] = self.pick_correlation(&list, c, src, &yr_all, base);
+            // Bucket one tile row at a time, preserving raster order within
+            // each tile (the float reduction depends on that order).
+            let mut tiles: [Vec<&Blk>; GROUP_DIM / 64] = Default::default();
+            let mut scratch = [Vec::new(), Vec::new(), Vec::new()];
+            for row in blks.chunk_by(|a, b| a.by / 8 == b.by / 8) {
+                let ty = row[0].by / 8;
+                for b in row {
+                    tiles[b.bx / 8].push(b);
+                }
+                for (tx, list) in tiles[..tw].iter_mut().enumerate() {
+                    let slot = &mut cmap[ty * tw + tx];
+                    slot[0] = self.pick_correlation(list, 0, &x_all, &yr_all, 0.0, &mut scratch);
+                    slot[1] = self.pick_correlation(list, 2, &b_all, &yr_all, 1.0, &mut scratch);
+                    list.clear();
                 }
             }
         }
@@ -603,10 +612,21 @@ impl Ctx<'_> {
 
     /// Pick the correlation factor of channel `c` (X or B) for one tile by
     /// minimising a log-magnitude cost proxy of the quantised residual.
-    fn pick_correlation(&self, list: &[&Blk], c: usize, src: &[f32], yr: &[f32], base: f32) -> i32 {
+    fn pick_correlation(
+        &self,
+        list: &[&Blk],
+        c: usize,
+        src: &[f32],
+        yr: &[f32],
+        base: f32,
+        scratch: &mut [Vec<f32>; 3],
+    ) -> i32 {
         // Only coefficients with a non-zero reconstructed Y depend on the
         // factor; gather them (with their quantisation scale) once.
-        let (mut s, mut y, mut wm) = (Vec::new(), Vec::new(), Vec::new());
+        let [s, y, wm] = scratch;
+        s.clear();
+        y.clear();
+        wm.clear();
         for b in list {
             let t = self.tables.get(b.acs);
             let n = t.w * t.h;
@@ -626,7 +646,7 @@ impl Ctx<'_> {
         let simd = self.dct.has_simd();
         let cost = |k: i32| -> f32 {
             let r = base + k as f32 / CFL_FACTOR;
-            correlation_cost(simd, &s, &y, &wm, r)
+            correlation_cost(simd, s, y, wm, r)
         };
         let zero = cost(0);
         let mut best = (zero, 0i32);
