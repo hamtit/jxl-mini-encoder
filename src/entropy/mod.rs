@@ -268,6 +268,20 @@ struct ClusterHist {
 }
 
 impl ClusterHist {
+    fn from_dense(h: &[u32], table: &[f64; XLOGX_N]) -> Self {
+        let mut total = 0u64;
+        let mut nonzero = 0usize;
+        let mut sum_xlogx = 0.0;
+        for &c in h {
+            if c > 0 {
+                total += u64::from(c);
+                nonzero += 1;
+                sum_xlogx += xlogx_with(table, u64::from(c));
+            }
+        }
+        ClusterHist { counts: h.to_vec(), total, nonzero, sum_xlogx }
+    }
+
     fn from_sparse(s: &SparseHist) -> Self {
         let mut counts = vec![0u32; s.alphabet];
         for &(sym, v) in &s.entries {
@@ -427,27 +441,22 @@ impl ClusterHist {
 fn cluster(hists: &[Vec<u32>], max_clusters: usize, refine_rounds: usize) -> (Vec<u8>, usize) {
     let max_clusters = max_clusters.clamp(1, 255);
     let table = xlogx_table();
-    let mut used = Vec::new();
-    let mut sparse = Vec::new();
-    for (i, h) in hists.iter().enumerate() {
-        if h.iter().any(|&c| c > 0) {
-            used.push(i);
-            sparse.push(SparseHist::from_dense(h, table));
-        }
-    }
+    let used: Vec<usize> =
+        hists.iter().enumerate().filter_map(|(i, h)| h.iter().any(|&c| c > 0).then_some(i)).collect();
     if used.is_empty() {
         return (vec![0; hists.len()], 1);
     }
-    let costs: Vec<f64> = sparse.iter().map(|s| s.cost(table)).collect();
     // Seed clusters: farthest-first among the used contexts.
-    let mut cluster_hist: Vec<ClusterHist> = Vec::new();
+    let mut cluster_hist: Vec<ClusterHist> = Vec::with_capacity(used.len().min(max_clusters));
     let mut assign = vec![0usize; hists.len()];
     if used.len() <= max_clusters {
-        for (k, (&i, sh)) in used.iter().zip(&sparse).enumerate() {
-            cluster_hist.push(ClusterHist::from_sparse(sh));
+        for (k, &i) in used.iter().enumerate() {
+            cluster_hist.push(ClusterHist::from_dense(&hists[i], table));
             assign[i] = k;
         }
     } else {
+        let sparse: Vec<SparseHist> = used.iter().map(|&i| SparseHist::from_dense(&hists[i], table)).collect();
+        let costs: Vec<f64> = sparse.iter().map(|s| s.cost(table)).collect();
         let first = (0..used.len()).max_by(|&a, &b| costs[a].total_cmp(&costs[b])).unwrap();
         let first_ch = ClusterHist::from_sparse(&sparse[first]);
         let first_cost = costs[first];
